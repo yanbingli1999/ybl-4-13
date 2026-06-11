@@ -10,6 +10,7 @@ const PORT = process.env.PORT || 3000;
 const DATA_DIR = path.join(__dirname, 'data');
 const DATASETS_FILE = path.join(DATA_DIR, 'datasets.json');
 const HISTORY_FILE = path.join(DATA_DIR, 'history.json');
+const SCORING_CONFIG_FILE = path.join(DATA_DIR, 'scoring-config.json');
 
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
@@ -24,6 +25,13 @@ function ensureDataFiles() {
   }
   if (!fs.existsSync(HISTORY_FILE)) {
     fs.writeFileSync(HISTORY_FILE, JSON.stringify([], null, 2));
+  }
+  if (!fs.existsSync(SCORING_CONFIG_FILE)) {
+    const defaultConfig = {
+      weights: { rSquared: 30, rmse: 25, outlierCount: 20, paramReasonability: 25 },
+      updatedAt: new Date().toISOString()
+    };
+    fs.writeFileSync(SCORING_CONFIG_FILE, JSON.stringify(defaultConfig, null, 2));
   }
 }
 ensureDataFiles();
@@ -318,6 +326,272 @@ app.delete('/api/history/:id', (req, res) => {
   }
   writeJsonFile(HISTORY_FILE, history);
   res.json({ success: true });
+});
+
+function evaluateParamReasonability(modelType, params, points) {
+  let score = 100;
+  let details = [];
+
+  const ys = points.map(p => p.y);
+  const xs = points.map(p => p.x);
+  const yRange = Math.max(...ys) - Math.min(...ys);
+  const xRange = Math.max(...xs) - Math.min(...xs) || 1;
+
+  switch (modelType) {
+    case 'linear': {
+      if (!isFinite(params.a) || !isFinite(params.b)) {
+        score -= 50;
+        details.push('参数包含非有限值');
+      }
+      if (Math.abs(params.a) > 1e10) {
+        score -= 30;
+        details.push('斜率绝对值过大，可能不稳定');
+      }
+      if (yRange > 0 && Math.abs(params.a * xRange) > yRange * 100) {
+        score -= 20;
+        details.push('斜率相对数据范围过大');
+      }
+      if (details.length === 0) {
+        details.push('参数在合理范围内');
+      }
+      break;
+    }
+    case 'exponential': {
+      if (!isFinite(params.a) || !isFinite(params.b)) {
+        score -= 50;
+        details.push('参数包含非有限值');
+      }
+      if (params.a <= 0) {
+        score -= 30;
+        details.push('系数a应为正值');
+      }
+      if (Math.abs(params.b) > 10) {
+        score -= 25;
+        details.push('指数系数b绝对值过大，模型易发散');
+      }
+      if (Math.abs(params.b * xRange) > 50) {
+        score -= 20;
+        details.push('指数增长范围过大，预测不可靠');
+      }
+      if (details.length === 0) {
+        details.push('参数在合理范围内');
+      }
+      break;
+    }
+    case 'quadratic': {
+      if (!isFinite(params.a) || !isFinite(params.b) || !isFinite(params.c)) {
+        score -= 50;
+        details.push('参数包含非有限值');
+      }
+      if (Math.abs(params.a) < 1e-12) {
+        score -= 15;
+        details.push('二次项系数接近零，退化为线性模型');
+      }
+      if (Math.abs(params.a * xRange * xRange) > yRange * 1000) {
+        score -= 25;
+        details.push('二次项影响过大，模型不稳定');
+      }
+      if (details.length === 0) {
+        details.push('参数在合理范围内');
+      }
+      break;
+    }
+  }
+
+  return { score: Math.max(0, score), details };
+}
+
+function calculateModelScore(metrics, paramEval, outlierCount, weights, totalPoints) {
+  const rSquaredScore = Math.max(0, metrics.rSquared) * 100;
+  const maxRmse = metrics.rmse || 1;
+  const rmseScore = Math.max(0, 100 - (maxRmse / (maxRmse + 1)) * 100);
+  const outlierRatio = totalPoints > 0 ? outlierCount / totalPoints : 0;
+  const outlierScore = Math.max(0, (1 - outlierRatio) * 100);
+
+  const totalWeight = weights.rSquared + weights.rmse + weights.outlierCount + weights.paramReasonability;
+  const wR2 = weights.rSquared / totalWeight;
+  const wRmse = weights.rmse / totalWeight;
+  const wOutlier = weights.outlierCount / totalWeight;
+  const wParam = weights.paramReasonability / totalWeight;
+
+  const compositeScore = (
+    rSquaredScore * wR2 +
+    rmseScore * wRmse +
+    outlierScore * wOutlier +
+    paramEval.score * wParam
+  );
+
+  return {
+    compositeScore: Math.round(compositeScore * 100) / 100,
+    breakdown: {
+      rSquared: { value: metrics.rSquared, score: Math.round(rSquaredScore * 100) / 100, weight: weights.rSquared },
+      rmse: { value: metrics.rmse, score: Math.round(rmseScore * 100) / 100, weight: weights.rmse },
+      outlierCount: { value: outlierCount, score: Math.round(outlierScore * 100) / 100, weight: weights.outlierCount },
+      paramReasonability: { value: paramEval.score, score: Math.round(paramEval.score * 100) / 100, weight: weights.paramReasonability }
+    },
+    paramDetails: paramEval.details
+  };
+}
+
+function generateRecommendation(rankings) {
+  const best = rankings[0];
+  const reasons = [];
+
+  if (best.scoring.breakdown.rSquared.score >= 90) {
+    reasons.push('R²值接近1，拟合优度极高');
+  } else if (best.scoring.breakdown.rSquared.score >= 70) {
+    reasons.push('R²值较高，拟合优度良好');
+  }
+
+  if (best.scoring.breakdown.outlierCount.score >= 90) {
+    reasons.push('几乎无异常点，数据与模型高度吻合');
+  }
+
+  if (best.scoring.breakdown.paramReasonability.score >= 80) {
+    reasons.push('模型参数在合理范围内，预测可靠');
+  }
+
+  if (rankings.length > 1) {
+    const gap = best.scoring.compositeScore - rankings[1].scoring.compositeScore;
+    if (gap > 15) {
+      reasons.push('综合得分显著领先其他模型');
+    } else if (gap > 5) {
+      reasons.push('综合得分略优于次选模型');
+    } else {
+      reasons.push('与次选模型得分接近，建议结合实际场景选择');
+    }
+  }
+
+  if (reasons.length === 0) {
+    reasons.push('综合评分最高');
+  }
+
+  return reasons;
+}
+
+app.post('/api/compare', (req, res) => {
+  const { points, weights } = req.body;
+  if (!points || !Array.isArray(points) || points.length < 2) {
+    return res.status(400).json({ error: '至少需要2个数据点' });
+  }
+
+  const config = readJsonFile(SCORING_CONFIG_FILE);
+  const w = weights || config.weights || { rSquared: 30, rmse: 25, outlierCount: 20, paramReasonability: 25 };
+
+  const models = ['linear', 'exponential', 'quadratic'];
+  const results = [];
+
+  for (const modelType of models) {
+    let params, modelEquation, metrics, curvePoints, paramEval;
+    let fitError = null;
+
+    try {
+      switch (modelType) {
+        case 'linear':
+          params = linearRegression(points);
+          modelEquation = `y = ${params.a.toFixed(6)}x + ${params.b.toFixed(6)}`;
+          break;
+        case 'exponential':
+          params = exponentialRegression(points);
+          modelEquation = `y = ${params.a.toFixed(6)} · e^(${params.b.toFixed(6)}x)`;
+          break;
+        case 'quadratic':
+          params = quadraticRegression(points);
+          modelEquation = `y = ${params.a.toFixed(6)}x² + ${params.b.toFixed(6)}x + ${params.c.toFixed(6)}`;
+          break;
+      }
+
+      metrics = calculateMetrics(points, modelType, params);
+      curvePoints = generateCurvePoints(points, modelType, params);
+      paramEval = evaluateParamReasonability(modelType, params, points);
+
+      const outlierCount = metrics.outliers.filter(o => o.isOutlier).length;
+      const scoring = calculateModelScore(metrics, paramEval, outlierCount, w, points.length);
+
+      results.push({
+        modelType,
+        modelEquation,
+        params,
+        metrics: {
+          rSquared: metrics.rSquared,
+          mse: metrics.mse,
+          rmse: metrics.rmse,
+          mae: metrics.mae
+        },
+        outlierCount,
+        curvePoints,
+        residuals: metrics.residuals,
+        outliers: metrics.outliers,
+        scoring
+      });
+    } catch (e) {
+      fitError = e.message;
+      results.push({
+        modelType,
+        modelEquation: '拟合失败',
+        params: null,
+        metrics: { rSquared: 0, mse: Infinity, rmse: Infinity, mae: Infinity },
+        outlierCount: points.length,
+        curvePoints: [],
+        residuals: [],
+        outliers: [],
+        scoring: {
+          compositeScore: 0,
+          breakdown: {
+            rSquared: { value: 0, score: 0, weight: w.rSquared },
+            rmse: { value: Infinity, score: 0, weight: w.rmse },
+            outlierCount: { value: points.length, score: 0, weight: w.outlierCount },
+            paramReasonability: { value: 0, score: 0, weight: w.paramReasonability }
+          },
+          paramDetails: ['拟合失败: ' + fitError]
+        },
+        fitError
+      });
+    }
+  }
+
+  const validResults = results.filter(r => !r.fitError);
+  const sortedByScore = [...validResults].sort((a, b) => b.scoring.compositeScore - a.scoring.compositeScore);
+  sortedByScore.forEach((r, i) => { r.rank = i + 1; });
+
+  const failedResults = results.filter(r => r.fitError);
+  failedResults.forEach(r => { r.rank = results.length; });
+
+  const allRanked = [...sortedByScore, ...failedResults];
+  const recommendation = sortedByScore.length > 0 ? generateRecommendation(sortedByScore) : ['所有模型均拟合失败'];
+
+  res.json({
+    weights: w,
+    rankings: allRanked,
+    recommendation,
+    bestModel: sortedByScore.length > 0 ? sortedByScore[0].modelType : null
+  });
+});
+
+app.get('/api/scoring-config', (req, res) => {
+  const config = readJsonFile(SCORING_CONFIG_FILE);
+  res.json(config);
+});
+
+app.post('/api/scoring-config', (req, res) => {
+  const { weights } = req.body;
+  if (!weights) {
+    return res.status(400).json({ error: '缺少权重配置' });
+  }
+
+  const required = ['rSquared', 'rmse', 'outlierCount', 'paramReasonability'];
+  for (const key of required) {
+    if (typeof weights[key] !== 'number' || weights[key] < 0 || weights[key] > 100) {
+      return res.status(400).json({ error: `权重 ${key} 必须为0-100之间的数值` });
+    }
+  }
+
+  const config = {
+    weights,
+    updatedAt: new Date().toISOString()
+  };
+  writeJsonFile(SCORING_CONFIG_FILE, config);
+  res.json(config);
 });
 
 app.listen(PORT, () => {
